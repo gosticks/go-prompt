@@ -68,7 +68,7 @@ func (p *Prompt) Run() {
 	for {
 		select {
 		case b := <-bufCh:
-			if shouldExit, e := p.feed(b); shouldExit {
+			if shouldExit, e := p.feedQueued(b, bufCh); shouldExit {
 				p.renderer.BreakLine(p.buf)
 				stopReadBufCh <- struct{}{}
 				stopHandleSignalCh <- struct{}{}
@@ -166,6 +166,41 @@ func (p *Prompt) feed(b []byte) (shouldExit bool, exec *Exec) {
 	return
 }
 
+// feedQueued feeds b and then every key already waiting in bufCh, so that the
+// caller completes and renders once for all of them. The completer can take
+// longer than the key repeat interval, and running it after every key made
+// held keys lag behind. Only the keys that read the suggestions complete
+// before they are fed.
+func (p *Prompt) feedQueued(b []byte, bufCh chan []byte) (shouldExit bool, exec *Exec) {
+	for {
+		if shouldExit, exec = p.feed(b); shouldExit || exec != nil {
+			return shouldExit, exec
+		}
+		select {
+		case b = <-bufCh:
+		default:
+			return false, nil
+		}
+		if p.readsSuggestions(GetKey(b)) {
+			p.completion.Update(*p.buf.Document())
+		}
+	}
+}
+
+// readsSuggestions reports whether handleCompletionKeyBinding uses the
+// suggestions for key. Every other key resets the completion.
+func (p *Prompt) readsSuggestions(key Key) bool {
+	switch key {
+	case Tab, ControlI, BackTab:
+		return true
+	case Down:
+		return p.completion.Completing() || p.completionOnDown
+	case Up:
+		return p.completion.Completing()
+	}
+	return false
+}
+
 func (p *Prompt) handleCompletionKeyBinding(key Key, completing bool) {
 	switch key {
 	case Down:
@@ -253,7 +288,7 @@ func (p *Prompt) Input() string {
 	for {
 		select {
 		case b := <-bufCh:
-			if shouldExit, e := p.feed(b); shouldExit {
+			if shouldExit, e := p.feedQueued(b, bufCh); shouldExit {
 				p.renderer.BreakLine(p.buf)
 				stopReadBufCh <- struct{}{}
 				return ""
